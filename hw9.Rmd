@@ -1,0 +1,263 @@
+---
+title: "Clinical Prediction Pipeline"
+date: " "
+output:
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r data_prep}
+library(lattice)
+library(NHANES)
+library(dplyr)
+library(caret)
+library(randomForest)
+library(doParallel) 
+
+data ("NHANES")
+table(NHANES$Diabetes)
+
+# Remove Race1 and BMI
+keep.var<-names(NHANES) %in% c("Age", "Education", "Poverty", "Weight", "Height", "Pulse", "Diabetes", "PhysActive", "Smoke100", "BPSysAve", "BPDiaAve", "TotChol")
+
+
+NHANES.subset<-NHANES[keep.var]
+
+str(NHANES.subset)
+
+#Remove missings and then remove duplicates
+NHANES.subset<-na.omit(NHANES.subset)
+NHANES.subset<-unique(NHANES.subset)
+
+#Check distributions
+summary(NHANES.subset)
+
+```
+
+### Set up: Partition data into training/testing
+
+```{r partition}
+
+set.seed(123)
+
+train.indices <- NHANES.subset %>%
+  pull(Diabetes) %>%
+  createDataPartition(p = 0.7, list = FALSE)
+
+train.data <- NHANES.subset[train.indices,]
+
+test.data <- NHANES.subset %>%
+  filter(!row_number() %in% train.indices)
+
+```
+
+### Model 1: Random Forest with 3 values of mtry and 3 values of ntree
+
+```{r}
+# Try mtry of all, half of all, sqrt of all, 
+# Try ntree of 100, 200, 300, 400, 500
+feat.count<-c((ncol(train.data)-1), (ncol(train.data)-1)/2, sqrt(ncol(train.data)-1))
+
+grid.rf<-expand.grid(mtry=feat.count)
+
+control.obj<-trainControl(method="cv", number=5, sampling="up") # 5-fold and up sampling
+
+tree.num<-seq(100,500, by=100)
+results.trees<-list()
+for (ntree in tree.num){
+  set.seed(123)
+    rf.nhanes<-train(
+                      Diabetes~., 
+                      data=train.data,
+                      method="rf", 
+                      trControl=control.obj, 
+                      metric="Accuracy", 
+                      tuneGrid=grid.rf, 
+                      importance=TRUE, 
+                      ntree=ntree)
+    index<-toString(ntree)
+  results.trees[[index]]<-rf.nhanes$results
+}
+
+output.nhanes<-bind_rows(results.trees, .id = "ntrees")
+best.tune<-output.nhanes[which.max(output.nhanes[,"Accuracy"]),]
+best.tune$mtry
+results.trees
+mtry.grid<-expand.grid(.mtry=best.tune$mtry)
+
+set.seed(123)
+    rf.nhanes.bt<-train(
+                        Diabetes~., 
+                        data=train.data, 
+                        method="rf", 
+                        trControl=control.obj, 
+                        metric="Accuracy", 
+                        tuneGrid=mtry.grid, 
+                        importance=TRUE, 
+                        ntree=as.numeric(best.tune$ntrees))
+
+confusionMatrix(rf.nhanes.bt)
+varImp(rf.nhanes.bt)
+varImpPlot(rf.nhanes.bt$finalModel)
+```
+
+The 5-fold cross-validated accuracy for the random forest model was 88.15% with 1.7% Sensitivity and 86.4% Specificity. 
+
+### Model 2: Support Vector Classifier 
+
+```{r}
+set.seed(123)
+
+control.obj <- trainControl(method="cv", number=5, sampling="up", classProbs = TRUE)
+
+set.seed(123)
+svc.nhanes <- train(
+                  Diabetes ~ ., 
+                  data=train.data, 
+                  method="svmLinear", 
+                  trControl=control.obj, 
+                  probability=TRUE, 
+                  preProcess=c("center", "scale"), 
+                  tuneGrid=expand.grid(C=seq(0.0001,100, length=5)))
+
+svc.nhanes$bestTune
+confusionMatrix(svc.nhanes)
+#coef(svc.nhanes$finalModel)
+```
+
+The 5-fold cross-validated accuracy for the support-vector classifier model was 74.16% overall with 8.6% Sensitivity and 65.6% Specificity. 
+
+### Model 3: Logistic Regression
+```{r}
+set.seed(123)
+
+control.obj<-trainControl(method="cv", number=5, sampling="up") 
+
+logit.nhanes<-train(
+                    Diabetes ~., 
+                    data=train.data, 
+                    method="glm", 
+                    family="binomial",
+                    preProcess=c("center", "scale"), 
+                    trControl=control.obj)
+
+logit.nhanes$results
+confusionMatrix(logit.nhanes)
+coef(logit.nhanes$finalModel)
+
+```
+
+The 5-fold cross-validated accuracy for the logistic regression model was 74.16% overall with 8.5% Sensitivity and 65.6% Specificity. 
+
+### Output predicted probabilities from each of the three models applied within the testing set. 
+
+```{r}
+
+#Predict in test-set and output probabilities
+rf.probs<-predict(rf.nhanes, test.data, type="prob")
+
+#Pull out predicted probabilities for Diabetes=Yes
+rf.pp<-rf.probs[,2]
+
+
+svc.probs<-predict(svc.nhanes,test.data, type="prob")
+svc.pp<-svc.probs[,2]
+
+
+#Predict in test-set using response type
+logit.probs<-predict(logit.nhanes, test.data, type="prob")
+logit.pp<-logit.probs[,2]
+
+#Examine distributions of predicted probabilities
+hist(rf.pp)
+hist(svc.pp)
+hist(logit.pp)
+```
+### Plot and compare calibration curves across the three algorithms. 
+
+```{r}
+pred.prob<-data.frame(Class=test.data$Diabetes, logit=logit.pp, rf=rf.pp, svc=svc.pp)
+
+calplot<-(calibration(Class ~ logit+rf+svc, data=pred.prob, class="Yes", cuts=20))
+
+xyplot(calplot, auto.key=list(columns=3))
+```
+
+### Calibrate the probabilities from SVC and RF
+
+Partition testing data into 2 sets: set to train calibration and then set to evaluate results
+
+Method 1: Platt's Scaling-train a logistic regression model on the outputs of your classifier
+
+```{r}
+
+set.seed(123)
+cal.data.index<-test.data$Diabetes %>% 
+  createDataPartition(p=0.5, list=F)
+
+cal.data<-test.data[cal.data.index, ]
+final.test.data<-test.data[-cal.data.index, ]
+
+#Calibration of RF
+
+#Predict on test-set without scaling to obtain raw pred prob in test set
+rf.probs.nocal<-predict(rf.nhanes, final.test.data, type="prob")
+rf.pp.nocal<-rf.probs.nocal[,2]
+
+#Apply model developed on training data to calibration dataset to obtain predictions
+rf.probs.cal<-predict(rf.nhanes, cal.data, type="prob")
+rf.pp.cal<-rf.probs.cal[,2]
+
+#Add to dataset with actual values from calibration data
+calibrf.data.frame<-data.frame(rf.pp.cal, cal.data$Diabetes)
+colnames(calibrf.data.frame)<-c("x", "y")
+
+#Use logistic regression to model predicted probabilities from calibration data to actual vales
+calibrf.model<-glm(y ~ x, data=calibrf.data.frame, family = binomial)
+
+#Apply calibration model above to raw predicted probabilities from test set
+data.test.rf<-data.frame(rf.pp.nocal)
+colnames(data.test.rf)<-c("x")
+platt.data.rf<-predict(calibrf.model, data.test.rf, type="response")
+
+platt.prob.rf<-data.frame(Class=final.test.data$Diabetes, rf.platt=platt.data.rf, rf=rf.pp.nocal)
+
+calplot.rf<-(calibration(Class ~ rf.platt+rf, data=platt.prob.rf, class="Yes", cuts=20))
+xyplot(calplot.rf, auto.key=list(columns=2))
+
+#Calibration of SVC
+
+#Predict on test-set without scaling
+svc.nocal<-predict(svc.nhanes,final.test.data, type="prob")
+svc.pp.nocal<-svc.nocal[,2]
+
+
+#Apply model developed on training data to calibration dataset to obtain predictions
+svc.cal<-predict(svc.nhanes,cal.data, type="prob")
+svc.pp.cal<-svc.cal[,2]
+
+#Add to dataset with actual values from calibration data
+
+calib.data.frame<-data.frame(svc.pp.cal, cal.data$Diabetes)
+colnames(calib.data.frame)<-c("x", "y")
+calib.model<-glm(y ~ x, data=calib.data.frame, family = binomial)
+
+#Predict on test set using model developed in calibration
+data.test<-data.frame(svc.pp.nocal)
+colnames(data.test)<-c("x")
+platt.data<-predict(calib.model, data.test, type="response")
+
+platt.prob<-data.frame(Class=final.test.data$Diabetes, svc.platt=platt.data, svc=svc.pp.nocal)
+
+calplot<-(calibration(Class ~ svc.platt+svc, data=platt.prob, class="Yes", cuts=20))
+xyplot(calplot, auto.key=list(columns=2))
+
+hist(platt.data)
+hist(platt.data.rf)
+
+```
+
+Ultimately, we should go with LR as the RF and SVC mdoels crash at the higher prediction probability bins.
